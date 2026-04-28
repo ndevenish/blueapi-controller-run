@@ -146,8 +146,7 @@ fn load_token() -> Result<String> {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(trimmed)
         .context("base64-decoding token cache")?;
-    let cache: CacheFile =
-        serde_json::from_slice(&decoded).context("parsing token cache JSON")?;
+    let cache: CacheFile = serde_json::from_slice(&decoded).context("parsing token cache JSON")?;
     Ok(cache.access_token)
 }
 
@@ -180,8 +179,7 @@ fn main() -> Result<()> {
 
     let cfg_text = fs::read_to_string(&cli.config)
         .with_context(|| format!("reading config {}", cli.config.display()))?;
-    let cfg: AppConfig =
-        serde_yaml::from_str(&cfg_text).context("parsing config YAML")?;
+    let cfg: AppConfig = serde_yaml::from_str(&cfg_text).context("parsing config YAML")?;
 
     note_logging(&cfg.logging, cli.verbose);
 
@@ -193,15 +191,22 @@ fn main() -> Result<()> {
         if let Some(u) = &cfg.stomp.url {
             eprintln!("[cfg] stomp.url   = {u}");
         }
-        eprintln!("[run] mode = {}", if foreground { "foreground" } else { "background" });
+        eprintln!(
+            "[run] mode = {}",
+            if foreground {
+                "foreground"
+            } else {
+                "background"
+            }
+        );
     }
 
     if foreground && !cfg.stomp.enabled {
         bail!("Stomp configuration required to run plans in foreground is missing or disabled");
     }
 
-    let params: Value = serde_json::from_str(&cli.parameters)
-        .context("parameters must be valid JSON")?;
+    let params: Value =
+        serde_json::from_str(&cli.parameters).context("parameters must be valid JSON")?;
     if !params.is_object() {
         bail!("parameters must be a JSON object");
     }
@@ -236,7 +241,11 @@ fn main() -> Result<()> {
     let status = resp.status();
     let body_text = resp.text().unwrap_or_default();
     if !status.is_success() {
-        bail!(handle_create_task_error(status.as_u16(), &body_text, &cli.name));
+        bail!(handle_create_task_error(
+            status.as_u16(),
+            &body_text,
+            &cli.name
+        ));
     }
     let task_id = serde_json::from_str::<Value>(&body_text)
         .ok()
@@ -273,7 +282,9 @@ fn main() -> Result<()> {
         eprintln!("[task] started {task_id}, waiting for completion");
     }
 
-    let deadline = cli.timeout.map(|t| Instant::now() + Duration::from_secs_f64(t));
+    let deadline = cli
+        .timeout
+        .map(|t| Instant::now() + Duration::from_secs_f64(t));
     let outcome = stomp.wait_for_completion(&task_id, deadline)?;
     let _ = stomp.disconnect();
 
@@ -458,7 +469,9 @@ impl StompClient {
                 }
                 if let Some((k, v)) = line.split_once(':') {
                     // STOMP says first occurrence wins
-                    headers.entry(k.to_string()).or_insert_with(|| v.to_string());
+                    headers
+                        .entry(k.to_string())
+                        .or_insert_with(|| v.to_string());
                 }
             }
             return Ok(Frame {
@@ -469,11 +482,7 @@ impl StompClient {
         }
     }
 
-    fn wait_for_completion(
-        &mut self,
-        task_id: &str,
-        deadline: Option<Instant>,
-    ) -> Result<Outcome> {
+    fn wait_for_completion(&mut self, task_id: &str, deadline: Option<Instant>) -> Result<Outcome> {
         loop {
             if let Some(d) = deadline {
                 let now = Instant::now();
