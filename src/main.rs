@@ -16,7 +16,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use clap::{ArgAction, Parser};
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -68,19 +67,17 @@ struct Cli {
 }
 
 // ---------------------------------------------------------------------------
-// Config
+// Config (YAML, minimal hand-rolled parser — see parse_yaml below)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default)]
 struct AppConfig {
     api: ApiConfig,
     stomp: StompConfig,
     logging: LoggingConfig,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(default)]
+#[derive(Debug)]
 struct ApiConfig {
     url: String,
 }
@@ -92,31 +89,131 @@ impl Default for ApiConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default)]
 struct StompConfig {
     enabled: bool,
     url: Option<String>,
     auth: Option<BasicAuth>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct BasicAuth {
     username: String,
     password: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Default)]
 struct LoggingConfig {
     level: Option<String>,
     graylog: Option<GraylogConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct GraylogConfig {
     enabled: bool,
     url: String,
+}
+
+impl AppConfig {
+    fn from_yaml(text: &str) -> Result<Self> {
+        let flat = parse_yaml(text)?;
+        let get = |k: &str| flat.get(k).cloned();
+        let bool_ = |k: &str| {
+            flat.get(k)
+                .map(|s| matches!(s.as_str(), "true" | "True" | "yes" | "on"))
+                .unwrap_or(false)
+        };
+        Ok(Self {
+            api: ApiConfig {
+                url: get("api.url").unwrap_or_else(|| "http://localhost:8000".into()),
+            },
+            stomp: StompConfig {
+                enabled: bool_("stomp.enabled"),
+                url: get("stomp.url"),
+                auth: match (get("stomp.auth.username"), get("stomp.auth.password")) {
+                    (Some(u), Some(p)) => Some(BasicAuth {
+                        username: u,
+                        password: p,
+                    }),
+                    _ => None,
+                },
+            },
+            logging: LoggingConfig {
+                level: get("logging.level"),
+                graylog: get("logging.graylog.url").map(|url| GraylogConfig {
+                    enabled: bool_("logging.graylog.enabled"),
+                    url,
+                }),
+            },
+        })
+    }
+}
+
+/// Tiny YAML parser: handles the subset blueapi configs use — nested mappings
+/// of `key: value` (scalar, optionally quoted), with `#` comments. Lines that
+/// start with `-` are silently skipped (we don't read inside lists). Any
+/// schema beyond that is rejected.
+fn parse_yaml(text: &str) -> Result<HashMap<String, String>> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut stack: Vec<(usize, String)> = Vec::new();
+
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = strip_yaml_comment(raw);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &line[indent..];
+        if rest.starts_with('-') {
+            continue; // list entries not supported / not needed
+        }
+
+        while stack.last().is_some_and(|(i, _)| *i >= indent) {
+            stack.pop();
+        }
+
+        let (key, value) = rest
+            .split_once(':')
+            .ok_or_else(|| anyhow!("config: line {} missing ':': {raw}", lineno + 1))?;
+        let key = key.trim().to_string();
+        let value = strip_yaml_quotes(value.trim());
+
+        let mut path: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
+        path.push(&key);
+        let full_key = path.join(".");
+
+        if value.is_empty() {
+            stack.push((indent, key));
+        } else {
+            out.insert(full_key, value.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn strip_yaml_comment(s: &str) -> &str {
+    // Strip `#` comments but keep `#` that aren't preceded by whitespace
+    // (e.g. fragments inside URLs). Doesn't try to handle `#` inside quoted
+    // strings — blueapi configs don't use them.
+    let mut prev = ' ';
+    for (i, c) in s.char_indices() {
+        if c == '#' && (i == 0 || prev == ' ' || prev == '\t') {
+            return &s[..i];
+        }
+        prev = c;
+    }
+    s
+}
+
+fn strip_yaml_quotes(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 2
+        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -202,7 +299,7 @@ struct AuthOutcome {
     banner_reason: Option<String>,
 }
 
-fn obtain_token(cache_path: &Path, http: &reqwest::blocking::Client, verbose: bool) -> AuthOutcome {
+fn obtain_token(cache_path: &Path, http: &ureq::Agent, verbose: bool) -> AuthOutcome {
     let mut cache = match load_cache(cache_path) {
         Ok(c) => c,
         Err(e) => {
@@ -269,7 +366,7 @@ fn obtain_token(cache_path: &Path, http: &reqwest::blocking::Client, verbose: bo
     }
 }
 
-fn refresh_cache(cache: &mut Value, http: &reqwest::blocking::Client) -> Result<()> {
+fn refresh_cache(cache: &mut Value, http: &ureq::Agent) -> Result<()> {
     let oidc = cache
         .get("oidc_config")
         .ok_or_else(|| anyhow!("cache missing oidc_config block"))?;
@@ -294,34 +391,31 @@ fn refresh_cache(cache: &mut Value, http: &reqwest::blocking::Client) -> Result<
 
     let wk: Value = http
         .get(&well_known_url)
-        .send()
+        .call()
         .with_context(|| format!("GET {well_known_url}"))?
-        .error_for_status()
-        .context("fetching OIDC discovery document")?
-        .json()
+        .into_json()
         .context("parsing OIDC discovery document")?;
     let token_endpoint = wk
         .get("token_endpoint")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("OIDC discovery doc missing token_endpoint"))?;
 
-    let resp = http
+    let body: Value = http
         .post(token_endpoint)
-        .form(&[
+        .send_form(&[
             ("client_id", client_id.as_str()),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
         ])
-        .send()
-        .context("POST to token endpoint")?;
-    let status = resp.status();
-    if !status.is_success() {
-        bail!(
-            "token endpoint returned {status}: {}",
-            resp.text().unwrap_or_default()
-        );
-    }
-    let body: Value = resp.json().context("parsing token response")?;
+        .map_err(|e| match e {
+            ureq::Error::Status(code, resp) => anyhow!(
+                "token endpoint returned {code}: {}",
+                resp.into_string().unwrap_or_default()
+            ),
+            ureq::Error::Transport(t) => anyhow!("token endpoint transport error: {t}"),
+        })?
+        .into_json()
+        .context("parsing token response")?;
     let access = body
         .get("access_token")
         .and_then(Value::as_str)
@@ -397,7 +491,7 @@ fn main() -> Result<()> {
 
     let cfg_text = fs::read_to_string(&cli.config)
         .with_context(|| format!("reading config {}", cli.config.display()))?;
-    let cfg: AppConfig = serde_yaml::from_str(&cfg_text).context("parsing config YAML")?;
+    let cfg = AppConfig::from_yaml(&cfg_text).context("parsing config YAML")?;
 
     note_logging(&cfg.logging, cli.verbose);
 
@@ -429,9 +523,9 @@ fn main() -> Result<()> {
         bail!("parameters must be a JSON object");
     }
 
-    let http = reqwest::blocking::Client::builder()
-        .build()
-        .context("building HTTP client")?;
+    let http: ureq::Agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .build();
 
     let cache_path_buf = cache_path();
     let auth = obtain_token(&cache_path_buf, &http, cli.verbose);
@@ -448,37 +542,29 @@ fn main() -> Result<()> {
     });
 
     // 1) POST /tasks  →  { "task_id": "<uuid>" }
-    let mut req = http.post(format!("{api_base}/tasks")).json(&task_request);
-    if !token.is_empty() {
-        req = req.bearer_auth(&token);
-    }
-    let resp = req.send().context("POST /tasks")?;
-    let status = resp.status();
-    let body_text = resp.text().unwrap_or_default();
-    if !status.is_success() {
-        if (status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN)
-            && auth.banner_reason.is_none()
-        {
-            print_login_banner(
-                &cli.config,
-                &format!(
-                    "Server rejected your access token (HTTP {}).",
-                    status.as_u16()
-                ),
-            );
+    let body_json: Value = match send_authed_json(
+        &http,
+        "POST",
+        &format!("{api_base}/tasks"),
+        &token,
+        &task_request,
+    ) {
+        Ok(v) => v,
+        Err(HttpFailure::Status { code, body }) => {
+            if (code == 401 || code == 403) && auth.banner_reason.is_none() {
+                print_login_banner(
+                    &cli.config,
+                    &format!("Server rejected your access token (HTTP {code})."),
+                );
+            }
+            bail!(handle_create_task_error(code, &body, &cli.name));
         }
-        bail!(handle_create_task_error(
-            status.as_u16(),
-            &body_text,
-            &cli.name
-        ));
-    }
-    let task_id = serde_json::from_str::<Value>(&body_text)
-        .ok()
-        .as_ref()
-        .and_then(|v| v.get("task_id"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("POST /tasks: response had no task_id: {body_text}"))?
+        Err(HttpFailure::Transport(e)) => return Err(e).context("POST /tasks"),
+    };
+    let task_id = body_json
+        .get("task_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("POST /tasks: response had no task_id: {body_json}"))?
         .to_string();
 
     if cli.verbose {
@@ -544,40 +630,63 @@ fn main() -> Result<()> {
 }
 
 fn start_task(
-    http: &reqwest::blocking::Client,
+    http: &ureq::Agent,
     api_base: &str,
     token: &str,
     task_id: &str,
     config_path: &Path,
     banner_already_shown: bool,
 ) -> Result<()> {
-    let mut req = http
-        .put(format!("{api_base}/worker/task"))
-        .json(&json!({ "task_id": task_id }));
-    if !token.is_empty() {
-        req = req.bearer_auth(token);
-    }
-    let resp = req.send().context("PUT /worker/task")?;
-    let status = resp.status();
-    if !status.is_success() {
-        if (status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN)
-            && !banner_already_shown
-        {
-            print_login_banner(
-                config_path,
-                &format!(
-                    "Server rejected your access token (HTTP {}).",
-                    status.as_u16()
-                ),
-            );
+    match send_authed_json(
+        http,
+        "PUT",
+        &format!("{api_base}/worker/task"),
+        token,
+        &json!({ "task_id": task_id }),
+    ) {
+        Ok(_) => Ok(()),
+        Err(HttpFailure::Status { code, body }) => {
+            if (code == 401 || code == 403) && !banner_already_shown {
+                print_login_banner(
+                    config_path,
+                    &format!("Server rejected your access token (HTTP {code})."),
+                );
+            }
+            bail!("PUT /worker/task failed ({code}): {body}");
         }
-        bail!(
-            "PUT /worker/task failed ({}): {}",
-            status,
-            resp.text().unwrap_or_default()
-        );
+        Err(HttpFailure::Transport(e)) => Err(e).context("PUT /worker/task"),
     }
-    Ok(())
+}
+
+enum HttpFailure {
+    Status { code: u16, body: String },
+    Transport(anyhow::Error),
+}
+
+/// Send a JSON body via `method`, attaching `Authorization: Bearer <token>` if
+/// non-empty, and parse the 2xx response body as JSON. 4xx/5xx is split out
+/// into `HttpFailure::Status` so callers can react to 401/403.
+fn send_authed_json(
+    http: &ureq::Agent,
+    method: &str,
+    url: &str,
+    token: &str,
+    body: &Value,
+) -> std::result::Result<Value, HttpFailure> {
+    let mut req = http.request(method, url);
+    if !token.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    match req.send_json(body.clone()) {
+        Ok(resp) => resp
+            .into_json()
+            .map_err(|e| HttpFailure::Transport(anyhow!("decoding response JSON: {e}"))),
+        Err(ureq::Error::Status(code, resp)) => Err(HttpFailure::Status {
+            code,
+            body: resp.into_string().unwrap_or_default(),
+        }),
+        Err(ureq::Error::Transport(t)) => Err(HttpFailure::Transport(anyhow!(t.to_string()))),
+    }
 }
 
 fn handle_create_task_error(code: u16, body: &str, plan: &str) -> String {
