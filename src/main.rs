@@ -8,10 +8,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -120,24 +120,25 @@ struct GraylogConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Auth: load `${XDG_CACHE_HOME:-~/.cache}/blueapi_cache`
+// Auth: load + refresh `${XDG_CACHE_HOME:-~/.cache}/blueapi_cache`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct CacheFile {
-    access_token: String,
-}
+/// Refresh tokens that will expire within this many seconds.
+const TOKEN_LEEWAY_SECS: u64 = 30;
 
-fn load_token() -> Result<String> {
+fn cache_path() -> PathBuf {
     let cache_dir = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var_os("HOME").unwrap_or_default();
             PathBuf::from(home).join(".cache")
         });
-    let path = cache_dir.join("blueapi_cache");
+    cache_dir.join("blueapi_cache")
+}
+
+fn load_cache(path: &Path) -> Result<Value> {
     let raw =
-        fs::read(&path).with_context(|| format!("reading token cache at {}", path.display()))?;
+        fs::read(path).with_context(|| format!("reading token cache at {}", path.display()))?;
     let trimmed: &[u8] = raw
         .iter()
         .rposition(|b| !b.is_ascii_whitespace())
@@ -146,8 +147,225 @@ fn load_token() -> Result<String> {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(trimmed)
         .context("base64-decoding token cache")?;
-    let cache: CacheFile = serde_json::from_slice(&decoded).context("parsing token cache JSON")?;
-    Ok(cache.access_token)
+    serde_json::from_slice(&decoded).context("parsing token cache JSON")
+}
+
+fn save_cache(path: &Path, cache: &Value) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let json = serde_json::to_vec(cache).context("serialising cache")?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&json);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".blueapi_cache.tmp.{}", std::process::id()));
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(encoded.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)
+        .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+/// Pull `exp` (unix seconds) out of a JWT payload without verifying signature.
+/// Returns None if the token is malformed.
+fn jwt_exp(token: &str) -> Option<u64> {
+    let payload = token.split('.').nth(1)?;
+    let mut padded = payload.to_string();
+    while padded.len() % 4 != 0 {
+        padded.push('=');
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE
+        .decode(padded.as_bytes())
+        .ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("exp").and_then(Value::as_u64)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct AuthOutcome {
+    /// Access token to send in `Authorization: Bearer …`. None if no cache or
+    /// cache had no token.
+    token: Option<String>,
+    /// If Some, the caller should print the login banner with this reason.
+    banner_reason: Option<String>,
+}
+
+fn obtain_token(cache_path: &Path, http: &reqwest::blocking::Client, verbose: bool) -> AuthOutcome {
+    let mut cache = match load_cache(cache_path) {
+        Ok(c) => c,
+        Err(e) => {
+            if verbose {
+                eprintln!("[auth] no cached token ({e:#}); proceeding unauthenticated");
+            }
+            return AuthOutcome {
+                token: None,
+                banner_reason: None,
+            };
+        }
+    };
+
+    let access = cache
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if access.is_empty() {
+        return AuthOutcome {
+            token: None,
+            banner_reason: Some("Cached entry has no access token.".into()),
+        };
+    }
+
+    let expired = match jwt_exp(&access) {
+        Some(exp) => now_secs() + TOKEN_LEEWAY_SECS >= exp,
+        None => true, // unparseable -> assume expired, force refresh
+    };
+
+    if !expired {
+        return AuthOutcome {
+            token: Some(access),
+            banner_reason: None,
+        };
+    }
+
+    if verbose {
+        eprintln!("[auth] access token expired; attempting refresh");
+    }
+
+    match refresh_cache(&mut cache, http) {
+        Ok(()) => {
+            if let Err(e) = save_cache(cache_path, &cache) {
+                eprintln!("[auth] warning: failed to persist refreshed cache: {e:#}");
+            }
+            let new = cache
+                .get("access_token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if verbose {
+                eprintln!("[auth] token refreshed successfully");
+            }
+            AuthOutcome {
+                token: Some(new),
+                banner_reason: None,
+            }
+        }
+        Err(e) => AuthOutcome {
+            token: Some(access), // try the stale token anyway; server will 401
+            banner_reason: Some(format!("Token refresh failed: {e}")),
+        },
+    }
+}
+
+fn refresh_cache(cache: &mut Value, http: &reqwest::blocking::Client) -> Result<()> {
+    let oidc = cache
+        .get("oidc_config")
+        .ok_or_else(|| anyhow!("cache missing oidc_config block"))?;
+    let well_known_url = oidc
+        .get("well_known_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("cache missing oidc_config.well_known_url"))?
+        .to_string();
+    let client_id = oidc
+        .get("client_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("cache missing oidc_config.client_id"))?
+        .to_string();
+    let refresh_token = cache
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("cache missing refresh_token"))?
+        .to_string();
+    if refresh_token.is_empty() {
+        bail!("cached refresh_token is empty");
+    }
+
+    let wk: Value = http
+        .get(&well_known_url)
+        .send()
+        .with_context(|| format!("GET {well_known_url}"))?
+        .error_for_status()
+        .context("fetching OIDC discovery document")?
+        .json()
+        .context("parsing OIDC discovery document")?;
+    let token_endpoint = wk
+        .get("token_endpoint")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("OIDC discovery doc missing token_endpoint"))?;
+
+    let resp = http
+        .post(token_endpoint)
+        .form(&[
+            ("client_id", client_id.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token.as_str()),
+        ])
+        .send()
+        .context("POST to token endpoint")?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!(
+            "token endpoint returned {status}: {}",
+            resp.text().unwrap_or_default()
+        );
+    }
+    let body: Value = resp.json().context("parsing token response")?;
+    let access = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("refresh response missing access_token"))?
+        .to_string();
+    // Some IdPs rotate refresh tokens, others don't return one — keep the old.
+    let new_refresh = body
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .unwrap_or(&refresh_token)
+        .to_string();
+    let id_token = body
+        .get("id_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    cache["access_token"] = json!(access);
+    cache["refresh_token"] = json!(new_refresh);
+    cache["id_token"] = json!(id_token);
+    Ok(())
+}
+
+fn print_login_banner(config_path: &Path, reason: &str) {
+    let tty = std::io::stderr().is_terminal();
+    let (yel, bold, reset) = if tty {
+        ("\x1b[33m", "\x1b[1m", "\x1b[0m")
+    } else {
+        ("", "", "")
+    };
+    let bar: String = "═".repeat(72);
+    eprintln!();
+    eprintln!("{yel}╔{bar}╗{reset}");
+    eprintln!("{yel}║{reset}  {bold}AUTHENTICATION REQUIRED{reset}");
+    eprintln!("{yel}║{reset}");
+    eprintln!("{yel}║{reset}  {reason}");
+    eprintln!("{yel}║{reset}");
+    eprintln!("{yel}║{reset}  Refresh your token by running:");
+    eprintln!(
+        "{yel}║{reset}      {bold}blueapi -c {} login{reset}",
+        config_path.display()
+    );
+    eprintln!("{yel}╚{bar}╝{reset}");
+    eprintln!();
 }
 
 // ---------------------------------------------------------------------------
@@ -211,15 +429,16 @@ fn main() -> Result<()> {
         bail!("parameters must be a JSON object");
     }
 
-    let token = match load_token() {
-        Ok(t) => t,
-        Err(e) => {
-            if cli.verbose {
-                eprintln!("[auth] no token loaded ({e:#}); proceeding unauthenticated");
-            }
-            String::new()
-        }
-    };
+    let http = reqwest::blocking::Client::builder()
+        .build()
+        .context("building HTTP client")?;
+
+    let cache_path_buf = cache_path();
+    let auth = obtain_token(&cache_path_buf, &http, cli.verbose);
+    let token = auth.token.unwrap_or_default();
+    if let Some(reason) = &auth.banner_reason {
+        print_login_banner(&cli.config, reason);
+    }
 
     let api_base = cfg.api.url.trim_end_matches('/').to_string();
     let task_request = json!({
@@ -227,10 +446,6 @@ fn main() -> Result<()> {
         "params": params,
         "instrument_session": cli.instrument_session,
     });
-
-    let http = reqwest::blocking::Client::builder()
-        .build()
-        .context("building HTTP client")?;
 
     // 1) POST /tasks  →  { "task_id": "<uuid>" }
     let mut req = http.post(format!("{api_base}/tasks")).json(&task_request);
@@ -241,6 +456,17 @@ fn main() -> Result<()> {
     let status = resp.status();
     let body_text = resp.text().unwrap_or_default();
     if !status.is_success() {
+        if (status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN)
+            && auth.banner_reason.is_none()
+        {
+            print_login_banner(
+                &cli.config,
+                &format!(
+                    "Server rejected your access token (HTTP {}).",
+                    status.as_u16()
+                ),
+            );
+        }
         bail!(handle_create_task_error(
             status.as_u16(),
             &body_text,
@@ -259,9 +485,17 @@ fn main() -> Result<()> {
         eprintln!("[task] created {task_id}");
     }
 
+    let banner_already_shown = auth.banner_reason.is_some();
     if !foreground {
         // 2) PUT /worker/task to start it, then exit
-        start_task(&http, &api_base, &token, &task_id)?;
+        start_task(
+            &http,
+            &api_base,
+            &token,
+            &task_id,
+            &cli.config,
+            banner_already_shown,
+        )?;
         println!("{task_id}");
         return Ok(());
     }
@@ -277,7 +511,14 @@ fn main() -> Result<()> {
         .context("connecting to STOMP broker")?;
     stomp.subscribe("0", "/topic/public.worker.event")?;
 
-    start_task(&http, &api_base, &token, &task_id)?;
+    start_task(
+        &http,
+        &api_base,
+        &token,
+        &task_id,
+        &cli.config,
+        banner_already_shown,
+    )?;
     if cli.verbose {
         eprintln!("[task] started {task_id}, waiting for completion");
     }
@@ -307,6 +548,8 @@ fn start_task(
     api_base: &str,
     token: &str,
     task_id: &str,
+    config_path: &Path,
+    banner_already_shown: bool,
 ) -> Result<()> {
     let mut req = http
         .put(format!("{api_base}/worker/task"))
@@ -315,10 +558,22 @@ fn start_task(
         req = req.bearer_auth(token);
     }
     let resp = req.send().context("PUT /worker/task")?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if !status.is_success() {
+        if (status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN)
+            && !banner_already_shown
+        {
+            print_login_banner(
+                config_path,
+                &format!(
+                    "Server rejected your access token (HTTP {}).",
+                    status.as_u16()
+                ),
+            );
+        }
         bail!(
             "PUT /worker/task failed ({}): {}",
-            resp.status(),
+            status,
             resp.text().unwrap_or_default()
         );
     }
@@ -584,7 +839,3 @@ fn parse_tcp_url(url: &str) -> Result<(String, u16)> {
         .with_context(|| format!("invalid port in stomp url: {url}"))?;
     Ok((host.to_string(), port))
 }
-
-// Silence dead-code lint for the unused `Read` import on some toolchains
-#[allow(dead_code)]
-fn _force_read_in_scope<R: Read>(_: &R) {}
