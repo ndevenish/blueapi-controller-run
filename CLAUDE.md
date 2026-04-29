@@ -16,14 +16,15 @@ from "be fast" and "stay protocol-compatible with upstream blueapi".
 ## Layout
 
 Single binary. `src/main.rs` is sectioned with banner comments; the YAML
-config loader lives in its own module:
+config loader and the REST/auth client each live in their own module:
 
 | file / section        | covers                                                          |
 | --------------------- | --------------------------------------------------------------- |
 | `main.rs` § CLI       | `clap` derive — must keep flag shape close to `blueapi controller run` |
 | `config.rs`           | hand-rolled YAML parser — only `api.url`, `stomp.{enabled,url,auth}`, and `logging.graylog` are read |
-| `main.rs` § Auth      | cache load/save, JWT `exp` parsing, OIDC refresh, login banner  |
-| `main.rs` § Main      | `POST /tasks` → `PUT /worker/task` → optional STOMP wait        |
+| `blueapi.rs`          | `BlueApi` REST client: cache load/save, JWT `exp` parsing, OIDC refresh, `POST /tasks`, `PUT /worker/task`. Returns `ApiError::Unauthorised` for 401/403 so `main` can drive the login banner. |
+| `main.rs` § Auth      | cache directory resolution + login banner UI                    |
+| `main.rs` § Main      | wiring: `BlueApi::create_task` → `BlueApi::start_task` → optional STOMP wait |
 | `main.rs` § STOMP     | hand-rolled STOMP 1.2 client over `std::net::TcpStream`         |
 
 ## When upstream blueapi changes
