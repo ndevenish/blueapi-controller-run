@@ -353,3 +353,144 @@ fn handle_create_task_error(code: u16, body: &str, plan: &str) -> String {
         _ => format!("POST /tasks failed ({code}): {body}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_minimal_run_invocation() {
+        let cli = Cli::try_parse_from([
+            "blueapi",
+            "-c",
+            "cfg.yaml",
+            "controller",
+            "run",
+            "-i",
+            "sess",
+            "myplan",
+        ])
+        .unwrap();
+        assert_eq!(cli.config, PathBuf::from("cfg.yaml"));
+        assert!(!cli.verbose);
+        let TopCmd::Controller {
+            cmd: ControllerCmd::Run(run),
+        } = cli.cmd;
+        assert_eq!(run.name, "myplan");
+        assert_eq!(run.instrument_session, "sess");
+        assert_eq!(run.parameters, "{}");
+        assert!(!run.background);
+        assert!(!run.foreground);
+        assert!(run.timeout.is_none());
+    }
+
+    #[test]
+    fn cli_parses_full_run_invocation() {
+        let cli = Cli::try_parse_from([
+            "blueapi",
+            "-c",
+            "cfg.yaml",
+            "-v",
+            "controller",
+            "run",
+            "-i",
+            "sess",
+            "--bg",
+            "-t",
+            "1.5",
+            "myplan",
+            "{\"x\": 1}",
+        ])
+        .unwrap();
+        assert!(cli.verbose);
+        let TopCmd::Controller {
+            cmd: ControllerCmd::Run(run),
+        } = cli.cmd;
+        assert!(run.background);
+        assert_eq!(run.timeout, Some(1.5));
+        assert_eq!(run.parameters, "{\"x\": 1}");
+    }
+
+    #[test]
+    fn cli_rejects_foreground_with_background() {
+        let res = Cli::try_parse_from([
+            "blueapi",
+            "-c",
+            "c",
+            "controller",
+            "run",
+            "-i",
+            "s",
+            "--fg",
+            "--bg",
+            "p",
+        ]);
+        let err = match res {
+            Ok(_) => panic!("expected clap to reject --fg with --bg"),
+            Err(e) => e,
+        };
+        // clap surfaces the conflict — used by main() to fall through to passthrough.
+        assert!(err.to_string().to_lowercase().contains("cannot be used"));
+    }
+
+    #[test]
+    fn cli_rejects_unknown_subcommand() {
+        // Passthrough trigger: anything not modelled here must not parse.
+        assert!(Cli::try_parse_from(["blueapi", "-c", "c", "serve"]).is_err());
+        assert!(Cli::try_parse_from(["blueapi", "--version"]).is_err());
+        assert!(Cli::try_parse_from(["blueapi", "-c", "c", "controller", "state"]).is_err());
+    }
+
+    #[test]
+    fn cli_requires_config_and_session() {
+        assert!(Cli::try_parse_from(["blueapi", "controller", "run", "-i", "s", "p"]).is_err());
+        assert!(Cli::try_parse_from(["blueapi", "-c", "c", "controller", "run", "p"]).is_err());
+    }
+
+    #[test]
+    fn create_task_error_401_403() {
+        assert_eq!(
+            handle_create_task_error(401, "", "p"),
+            "Unauthorised request"
+        );
+        assert_eq!(
+            handle_create_task_error(403, "", "p"),
+            "Unauthorised request"
+        );
+    }
+
+    #[test]
+    fn create_task_error_404_names_plan() {
+        assert_eq!(
+            handle_create_task_error(404, "", "ascan"),
+            "Plan 'ascan' was not recognised"
+        );
+    }
+
+    #[test]
+    fn create_task_error_422_extracts_detail() {
+        let body = r#"{"detail": [{"loc": ["body", "x"], "msg": "field required"}]}"#;
+        let msg = handle_create_task_error(422, body, "p");
+        assert!(msg.starts_with("Incorrect parameters supplied: "));
+        assert!(msg.contains("field required"));
+    }
+
+    #[test]
+    fn create_task_error_422_falls_back_to_raw_body() {
+        let msg = handle_create_task_error(422, "not json", "p");
+        assert_eq!(msg, "Incorrect parameters supplied: not json");
+    }
+
+    #[test]
+    fn create_task_error_422_without_detail_field() {
+        // Valid JSON but no `detail` key → use raw body.
+        let msg = handle_create_task_error(422, r#"{"other": 1}"#, "p");
+        assert_eq!(msg, r#"Incorrect parameters supplied: {"other": 1}"#);
+    }
+
+    #[test]
+    fn create_task_error_other_status_includes_code_and_body() {
+        let msg = handle_create_task_error(500, "boom", "p");
+        assert_eq!(msg, "POST /tasks failed (500): boom");
+    }
+}

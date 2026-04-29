@@ -72,9 +72,12 @@ keep it waiting forever — fix the parser to match.
 
 ## Testing
 
-There are no unit tests. The protocol is tested empirically against a running
-blueapi server.
+Unit tests cover the pure-logic units — YAML parser, JWT `exp` extraction,
+STOMP frame/URL/outcome parsers, CLI shape, and the `POST /tasks` error
+mapper. The wire protocol (REST round-trip, STOMP completion event matching)
+is still tested empirically against a running blueapi server.
 
+- `cargo test` must pass.
 - `cargo build --release` and `cargo clippy ... -D warnings` must be clean.
 - For a real smoke test, point `-c` at a working `blueapi_config.yaml` and
   invoke a known plan. `--bg` exercises both REST calls without needing STOMP.

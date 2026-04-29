@@ -257,3 +257,116 @@ fn parse_tcp_url(url: &str) -> Result<(String, u16)> {
         .with_context(|| format!("invalid port in stomp url: {url}"))?;
     Ok((host.to_string(), port))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_tcp_url_with_scheme_and_port() {
+        assert_eq!(
+            parse_tcp_url("tcp://broker:61613").unwrap(),
+            ("broker".to_string(), 61613)
+        );
+    }
+
+    #[test]
+    fn parse_tcp_url_without_scheme() {
+        assert_eq!(
+            parse_tcp_url("broker:61613").unwrap(),
+            ("broker".to_string(), 61613)
+        );
+    }
+
+    #[test]
+    fn parse_tcp_url_defaults_port_when_omitted() {
+        assert_eq!(
+            parse_tcp_url("tcp://broker").unwrap(),
+            ("broker".to_string(), 61613)
+        );
+    }
+
+    #[test]
+    fn parse_tcp_url_strips_trailing_slash() {
+        assert_eq!(
+            parse_tcp_url("tcp://broker:61613/").unwrap(),
+            ("broker".to_string(), 61613)
+        );
+    }
+
+    #[test]
+    fn parse_tcp_url_rejects_bad_port() {
+        let err = parse_tcp_url("tcp://broker:nope").unwrap_err();
+        assert!(err.to_string().contains("invalid port"), "{err}");
+    }
+
+    #[test]
+    fn find_header_end_lf() {
+        assert_eq!(find_header_end(b"CMD\nh:v\n\nbody"), Some(9));
+    }
+
+    #[test]
+    fn find_header_end_crlf() {
+        assert_eq!(find_header_end(b"CMD\r\nh:v\r\n\r\nbody"), Some(12));
+    }
+
+    #[test]
+    fn find_header_end_returns_none_when_absent() {
+        assert_eq!(find_header_end(b"no terminator"), None);
+    }
+
+    #[test]
+    fn parse_outcome_error_carries_type_and_message() {
+        let ts = json!({
+            "result": {"outcome": "error", "type": "ValueError", "message": "bad arg"}
+        });
+        match parse_outcome(&ts) {
+            Outcome::Error { ty, message } => {
+                assert_eq!(ty, "ValueError");
+                assert_eq!(message, "bad arg");
+            }
+            Outcome::Success { .. } => panic!("expected Error"),
+        }
+    }
+
+    #[test]
+    fn parse_outcome_success_with_result() {
+        let ts = json!({
+            "result": {"outcome": "success", "type": "int", "result": 42}
+        });
+        match parse_outcome(&ts) {
+            Outcome::Success { result, ty } => {
+                assert_eq!(result, json!(42));
+                assert_eq!(ty, "int");
+            }
+            Outcome::Error { .. } => panic!("expected Success"),
+        }
+    }
+
+    #[test]
+    fn parse_outcome_success_when_result_block_absent() {
+        // task_status with no `result` field at all → treat as a None-returning success.
+        let ts = json!({"task_complete": true});
+        match parse_outcome(&ts) {
+            Outcome::Success { result, ty } => {
+                assert_eq!(result, Value::Null);
+                assert_eq!(ty, "NoneType");
+            }
+            Outcome::Error { .. } => panic!("expected Success"),
+        }
+    }
+
+    #[test]
+    fn parse_outcome_unknown_outcome_tag_is_success() {
+        // Anything that isn't "error" falls through to the success arm.
+        let ts = json!({"result": {"outcome": "weird", "type": "str", "result": "x"}});
+        match parse_outcome(&ts) {
+            Outcome::Success { result, ty } => {
+                assert_eq!(result, json!("x"));
+                assert_eq!(ty, "str");
+            }
+            Outcome::Error { .. } => panic!("expected Success"),
+        }
+    }
+}

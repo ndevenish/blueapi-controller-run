@@ -149,3 +149,146 @@ fn strip_yaml_quotes(s: &str) -> &str {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_yaml_yields_defaults() {
+        let cfg = AppConfig::from_yaml("").unwrap();
+        assert_eq!(cfg.api.url, "http://localhost:8000");
+        assert!(!cfg.stomp.enabled);
+        assert!(cfg.stomp.url.is_none());
+        assert!(cfg.stomp.auth.is_none());
+        assert!(cfg.logging.level.is_none());
+        assert!(cfg.logging.graylog.is_none());
+    }
+
+    #[test]
+    fn full_config_round_trip() {
+        let yaml = "\
+api:
+  url: http://example:8000
+stomp:
+  enabled: true
+  url: tcp://broker:61613
+  auth:
+    username: alice
+    password: hunter2
+logging:
+  level: INFO
+  graylog:
+    enabled: true
+    url: tcp://graylog:12201
+";
+        let cfg = AppConfig::from_yaml(yaml).unwrap();
+        assert_eq!(cfg.api.url, "http://example:8000");
+        assert!(cfg.stomp.enabled);
+        assert_eq!(cfg.stomp.url.as_deref(), Some("tcp://broker:61613"));
+        let auth = cfg.stomp.auth.expect("auth present");
+        assert_eq!(auth.username, "alice");
+        assert_eq!(auth.password, "hunter2");
+        assert_eq!(cfg.logging.level.as_deref(), Some("INFO"));
+        let g = cfg.logging.graylog.expect("graylog present");
+        assert!(g.enabled);
+        assert_eq!(g.url, "tcp://graylog:12201");
+    }
+
+    #[test]
+    fn bool_truthy_variants() {
+        for v in ["true", "True", "yes", "on"] {
+            let yaml = format!("stomp:\n  enabled: {v}\n");
+            assert!(AppConfig::from_yaml(&yaml).unwrap().stomp.enabled, "{v}");
+        }
+        for v in ["false", "False", "no", "off", "0"] {
+            let yaml = format!("stomp:\n  enabled: {v}\n");
+            assert!(!AppConfig::from_yaml(&yaml).unwrap().stomp.enabled, "{v}");
+        }
+    }
+
+    #[test]
+    fn comments_and_blank_lines_ignored() {
+        let yaml = "\
+# leading comment
+api:
+  url: http://x:1  # trailing comment
+
+stomp:
+  enabled: true
+";
+        let cfg = AppConfig::from_yaml(yaml).unwrap();
+        assert_eq!(cfg.api.url, "http://x:1");
+        assert!(cfg.stomp.enabled);
+    }
+
+    #[test]
+    fn hash_inside_url_is_preserved() {
+        // `#` not preceded by whitespace must NOT start a comment.
+        let yaml = "api:\n  url: http://x/y#frag\n";
+        let cfg = AppConfig::from_yaml(yaml).unwrap();
+        assert_eq!(cfg.api.url, "http://x/y#frag");
+    }
+
+    #[test]
+    fn list_lines_are_skipped() {
+        let yaml = "\
+api:
+  url: http://x:1
+items:
+  - one
+  - two
+stomp:
+  enabled: true
+";
+        let cfg = AppConfig::from_yaml(yaml).unwrap();
+        assert_eq!(cfg.api.url, "http://x:1");
+        assert!(cfg.stomp.enabled);
+    }
+
+    #[test]
+    fn quoted_values_are_unwrapped() {
+        let yaml = "api:\n  url: \"http://x:1\"\nstomp:\n  url: 'tcp://b:1'\n";
+        let cfg = AppConfig::from_yaml(yaml).unwrap();
+        assert_eq!(cfg.api.url, "http://x:1");
+        assert_eq!(cfg.stomp.url.as_deref(), Some("tcp://b:1"));
+    }
+
+    #[test]
+    fn missing_colon_is_an_error() {
+        let err = AppConfig::from_yaml("api\n").unwrap_err();
+        assert!(err.to_string().contains("missing ':'"), "{err}");
+    }
+
+    #[test]
+    fn partial_stomp_auth_is_ignored() {
+        let yaml = "stomp:\n  auth:\n    username: alice\n";
+        let cfg = AppConfig::from_yaml(yaml).unwrap();
+        assert!(cfg.stomp.auth.is_none());
+    }
+
+    #[test]
+    fn graylog_requires_url() {
+        let yaml = "logging:\n  graylog:\n    enabled: true\n";
+        let cfg = AppConfig::from_yaml(yaml).unwrap();
+        assert!(cfg.logging.graylog.is_none());
+    }
+
+    #[test]
+    fn strip_comment_only_after_whitespace() {
+        assert_eq!(strip_yaml_comment("foo # bar"), "foo ");
+        assert_eq!(strip_yaml_comment("# whole line"), "");
+        assert_eq!(strip_yaml_comment("foo#bar"), "foo#bar");
+        assert_eq!(strip_yaml_comment("foo\t# bar"), "foo\t");
+    }
+
+    #[test]
+    fn strip_quotes_only_when_matched() {
+        assert_eq!(strip_yaml_quotes("\"hi\""), "hi");
+        assert_eq!(strip_yaml_quotes("'hi'"), "hi");
+        assert_eq!(strip_yaml_quotes("hi"), "hi");
+        assert_eq!(strip_yaml_quotes("\"hi'"), "\"hi'");
+        assert_eq!(strip_yaml_quotes("\""), "\"");
+        assert_eq!(strip_yaml_quotes(""), "");
+    }
+}

@@ -320,3 +320,56 @@ fn refresh_cache(cache: &mut Value, http: &ureq::Agent) -> Result<()> {
     cache["id_token"] = json!(id_token);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    fn make_jwt(payload: &Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}");
+        let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+        format!("{header}.{body}.sig")
+    }
+
+    #[test]
+    fn jwt_exp_extracts_numeric_claim() {
+        let token = make_jwt(&json!({"sub": "alice", "exp": 1_700_000_000_u64}));
+        assert_eq!(jwt_exp(&token), Some(1_700_000_000));
+    }
+
+    #[test]
+    fn jwt_exp_handles_missing_padding() {
+        // Construct a payload whose URL-safe encoding has no `=` padding,
+        // forcing the function's manual `=` padding loop to do work.
+        let token = make_jwt(&json!({"exp": 1_u64}));
+        assert_eq!(jwt_exp(&token), Some(1));
+    }
+
+    #[test]
+    fn jwt_exp_returns_none_when_no_dots() {
+        assert_eq!(jwt_exp("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn jwt_exp_returns_none_when_payload_unparseable() {
+        let bad = format!(
+            "{}.{}.sig",
+            URL_SAFE_NO_PAD.encode(b"hdr"),
+            URL_SAFE_NO_PAD.encode(b"not-json"),
+        );
+        assert_eq!(jwt_exp(&bad), None);
+    }
+
+    #[test]
+    fn jwt_exp_returns_none_when_exp_missing() {
+        let token = make_jwt(&json!({"sub": "alice"}));
+        assert_eq!(jwt_exp(&token), None);
+    }
+
+    #[test]
+    fn jwt_exp_returns_none_when_exp_not_number() {
+        let token = make_jwt(&json!({"exp": "soon"}));
+        assert_eq!(jwt_exp(&token), None);
+    }
+}
