@@ -30,6 +30,7 @@ pub struct BlueApi {
     pub auth_banner_reason: Option<String>,
 }
 
+#[derive(Debug)]
 pub enum ApiError {
     /// HTTP 401/403 — caller should prompt for re-login.
     Unauthorised { code: u16, body: String },
@@ -371,5 +372,232 @@ mod tests {
     fn jwt_exp_returns_none_when_exp_not_number() {
         let token = make_jwt(&json!({"exp": "soon"}));
         assert_eq!(jwt_exp(&token), None);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire tests: in-process fake REST server speaking just enough HTTP/1.1 to
+// drive `create_task` and `start_task` end to end. Their job is to lock in
+// the request/response JSON shapes and the 401/403/422/etc → ApiError mapping
+// so upstream protocol drift fails here, not at runtime against a real server.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::{self, JoinHandle};
+
+    struct HttpRequest {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn read_request(stream: &mut TcpStream) -> HttpRequest {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).expect("read head");
+            head.push(byte[0]);
+        }
+        let head = std::str::from_utf8(&head).expect("head utf8");
+        let mut lines = head.lines();
+        let request_line = lines.next().unwrap();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap().to_string();
+        let path = parts.next().unwrap().to_string();
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.parse().unwrap_or(0);
+                }
+                headers.push((k, v));
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            stream.read_exact(&mut body).expect("read body");
+        }
+        HttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        }
+    }
+
+    fn send_response(stream: &mut TcpStream, status: u16, status_text: &str, body: &str) {
+        let resp = format!(
+            "HTTP/1.1 {status} {status_text}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write response");
+    }
+
+    fn spawn_server<F>(handler: F) -> (String, JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            handler(stream);
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    fn make_api(api_base: String, token: &str) -> BlueApi {
+        BlueApi {
+            api_base,
+            http: ureq::AgentBuilder::new().build(),
+            token: token.to_string(),
+            auth_banner_reason: None,
+        }
+    }
+
+    fn auth_header(req: &HttpRequest) -> Option<&str> {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn create_task_round_trip() {
+        let (base, handle) = spawn_server(|mut s| {
+            let req = read_request(&mut s);
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.path, "/tasks");
+            assert_eq!(auth_header(&req), Some("Bearer tok"));
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["name"], "myplan");
+            assert_eq!(body["params"], json!({"x": 1}));
+            assert_eq!(body["instrument_session"], "sess");
+            send_response(&mut s, 200, "OK", r#"{"task_id":"abc-123"}"#);
+        });
+        let api = make_api(base, "tok");
+        let id = api.create_task("myplan", &json!({"x": 1}), "sess").unwrap();
+        assert_eq!(id, "abc-123");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn create_task_without_token_omits_authorization_header() {
+        let (base, handle) = spawn_server(|mut s| {
+            let req = read_request(&mut s);
+            assert_eq!(auth_header(&req), None);
+            send_response(&mut s, 200, "OK", r#"{"task_id":"x"}"#);
+        });
+        let api = make_api(base, "");
+        api.create_task("p", &json!({}), "s").unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn create_task_401_maps_to_unauthorised() {
+        let (base, handle) = spawn_server(|mut s| {
+            let _ = read_request(&mut s);
+            send_response(&mut s, 401, "Unauthorized", r#"{"detail":"nope"}"#);
+        });
+        let api = make_api(base, "tok");
+        match api.create_task("p", &json!({}), "s") {
+            Err(ApiError::Unauthorised { code, body }) => {
+                assert_eq!(code, 401);
+                assert!(body.contains("nope"));
+            }
+            _ => panic!("expected Unauthorised"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn create_task_403_maps_to_unauthorised() {
+        let (base, handle) = spawn_server(|mut s| {
+            let _ = read_request(&mut s);
+            send_response(&mut s, 403, "Forbidden", "{}");
+        });
+        let api = make_api(base, "tok");
+        assert!(matches!(
+            api.create_task("p", &json!({}), "s"),
+            Err(ApiError::Unauthorised { code: 403, .. })
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn create_task_5xx_maps_to_status_error() {
+        let (base, handle) = spawn_server(|mut s| {
+            let _ = read_request(&mut s);
+            send_response(&mut s, 500, "Internal Server Error", "boom");
+        });
+        let api = make_api(base, "tok");
+        match api.create_task("p", &json!({}), "s") {
+            Err(ApiError::Status { code, body }) => {
+                assert_eq!(code, 500);
+                assert_eq!(body, "boom");
+            }
+            _ => panic!("expected Status"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn create_task_response_missing_task_id_is_transport_error() {
+        let (base, handle) = spawn_server(|mut s| {
+            let _ = read_request(&mut s);
+            send_response(&mut s, 200, "OK", "{}");
+        });
+        let api = make_api(base, "tok");
+        assert!(matches!(
+            api.create_task("p", &json!({}), "s"),
+            Err(ApiError::Transport(_))
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn start_task_sends_put_with_task_id() {
+        let (base, handle) = spawn_server(|mut s| {
+            let req = read_request(&mut s);
+            assert_eq!(req.method, "PUT");
+            assert_eq!(req.path, "/worker/task");
+            assert_eq!(auth_header(&req), Some("Bearer tok"));
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body, json!({"task_id": "abc"}));
+            send_response(&mut s, 200, "OK", "{}");
+        });
+        let api = make_api(base, "tok");
+        api.start_task("abc").unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn start_task_401_maps_to_unauthorised() {
+        let (base, handle) = spawn_server(|mut s| {
+            let _ = read_request(&mut s);
+            send_response(&mut s, 401, "Unauthorized", "{}");
+        });
+        let api = make_api(base, "tok");
+        assert!(matches!(
+            api.start_task("abc"),
+            Err(ApiError::Unauthorised { code: 401, .. })
+        ));
+        handle.join().unwrap();
     }
 }

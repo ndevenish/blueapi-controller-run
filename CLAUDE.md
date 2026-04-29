@@ -72,10 +72,21 @@ keep it waiting forever — fix the parser to match.
 
 ## Testing
 
-Unit tests cover the pure-logic units — YAML parser, JWT `exp` extraction,
-STOMP frame/URL/outcome parsers, CLI shape, and the `POST /tasks` error
-mapper. The wire protocol (REST round-trip, STOMP completion event matching)
-is still tested empirically against a running blueapi server.
+Two layers of `cargo test` coverage:
+
+- Unit tests for the pure-logic units — YAML parser, JWT `exp` extraction,
+  STOMP frame/URL/outcome parsers, CLI shape, `POST /tasks` error mapper.
+- Wire tests against in-process fakes (a tiny HTTP server in `blueapi.rs`
+  and a tiny STOMP broker in `stomp.rs`, both hand-rolled on a thread bound
+  to `127.0.0.1:0`). These exist to lock in the JSON shapes of POST /tasks,
+  PUT /worker/task, and `WorkerEvent.task_status` so upstream protocol
+  drift fails `cargo test` rather than hanging the foreground wait at
+  runtime. **Don't add a test-only async dep to grow this layer** — the
+  hand-rolled fakes are deliberate; pulling in tokio or a mock-server crate
+  defeats the cold-start goal even at test time.
+
+End-to-end smoke testing against a running blueapi server is still the
+authoritative check before a release.
 
 - `cargo test` must pass.
 - `cargo build --release` and `cargo clippy ... -D warnings` must be clean.

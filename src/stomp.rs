@@ -370,3 +370,235 @@ mod tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wire tests: in-process fake broker speaking just enough STOMP 1.2 to drive
+// the client through CONNECT → SUBSCRIBE → MESSAGE. Their job is to lock in
+// the WorkerEvent / task_status JSON shape so upstream protocol drift is
+// caught here instead of by a hung foreground wait at runtime.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    fn read_server_frame(stream: &mut TcpStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).expect("server read");
+            if n == 0 || byte[0] == 0 {
+                return out;
+            }
+            out.push(byte[0]);
+        }
+    }
+
+    fn message_frame(body: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            b"MESSAGE\n\
+              destination:/topic/public.worker.event\n\
+              message-id:1\n\
+              subscription:0\n\
+              content-type:application/json\n\
+              \n",
+        );
+        out.extend_from_slice(body.as_bytes());
+        out.push(0);
+        out
+    }
+
+    fn spawn_broker<F>(handler: F) -> (String, JoinHandle<()>)
+    where
+        F: FnOnce(TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            handler(stream);
+        });
+        (format!("tcp://127.0.0.1:{port}"), handle)
+    }
+
+    /// Localhost — anything taking longer than this is a bug, not a slow test.
+    fn deadline() -> Option<Instant> {
+        Some(Instant::now() + Duration::from_secs(5))
+    }
+
+    fn drive_handshake(s: &mut TcpStream) {
+        let f = read_server_frame(s);
+        assert!(
+            f.starts_with(b"CONNECT\n"),
+            "expected CONNECT, got {:?}",
+            String::from_utf8_lossy(&f)
+        );
+        s.write_all(b"CONNECTED\nversion:1.2\n\n\0").unwrap();
+        let f = read_server_frame(s);
+        assert!(
+            f.starts_with(b"SUBSCRIBE\n"),
+            "expected SUBSCRIBE, got {:?}",
+            String::from_utf8_lossy(&f)
+        );
+    }
+
+    #[test]
+    fn completion_event_returns_success_outcome() {
+        let body = json!({
+            "task_status": {
+                "task_id": "abc",
+                "task_complete": true,
+                "result": {"outcome": "success", "type": "int", "result": 42}
+            }
+        })
+        .to_string();
+        let (url, handle) = spawn_broker(move |mut s| {
+            drive_handshake(&mut s);
+            s.write_all(&message_frame(&body)).unwrap();
+        });
+        let mut client = StompClient::connect(&url, None).unwrap();
+        client.subscribe("0", "/topic/public.worker.event").unwrap();
+        match client.wait_for_completion("abc", deadline()).unwrap() {
+            Outcome::Success { result, ty } => {
+                assert_eq!(result, json!(42));
+                assert_eq!(ty, "int");
+            }
+            Outcome::Error { .. } => panic!("expected Success"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn completion_event_returns_error_outcome() {
+        let body = json!({
+            "task_status": {
+                "task_id": "abc",
+                "task_complete": true,
+                "result": {"outcome": "error", "type": "ValueError", "message": "bad arg"}
+            }
+        })
+        .to_string();
+        let (url, handle) = spawn_broker(move |mut s| {
+            drive_handshake(&mut s);
+            s.write_all(&message_frame(&body)).unwrap();
+        });
+        let mut client = StompClient::connect(&url, None).unwrap();
+        client.subscribe("0", "/topic/public.worker.event").unwrap();
+        match client.wait_for_completion("abc", deadline()).unwrap() {
+            Outcome::Error { ty, message } => {
+                assert_eq!(ty, "ValueError");
+                assert_eq!(message, "bad arg");
+            }
+            Outcome::Success { .. } => panic!("expected Error"),
+        }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn events_for_other_task_ids_are_skipped() {
+        let other = json!({
+            "task_status": {
+                "task_id": "other",
+                "task_complete": true,
+                "result": {"outcome": "success", "type": "NoneType"}
+            }
+        })
+        .to_string();
+        let mine = json!({
+            "task_status": {
+                "task_id": "abc",
+                "task_complete": true,
+                "result": {"outcome": "success", "type": "NoneType"}
+            }
+        })
+        .to_string();
+        let (url, handle) = spawn_broker(move |mut s| {
+            drive_handshake(&mut s);
+            s.write_all(&message_frame(&other)).unwrap();
+            s.write_all(&message_frame(&mine)).unwrap();
+        });
+        let mut client = StompClient::connect(&url, None).unwrap();
+        client.subscribe("0", "/topic/public.worker.event").unwrap();
+        assert!(matches!(
+            client.wait_for_completion("abc", deadline()).unwrap(),
+            Outcome::Success { .. }
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn incomplete_events_for_target_task_are_skipped() {
+        let progress = json!({
+            "task_status": {"task_id": "abc", "task_complete": false}
+        })
+        .to_string();
+        let done = json!({
+            "task_status": {
+                "task_id": "abc",
+                "task_complete": true,
+                "result": {"outcome": "success", "type": "NoneType"}
+            }
+        })
+        .to_string();
+        let (url, handle) = spawn_broker(move |mut s| {
+            drive_handshake(&mut s);
+            s.write_all(&message_frame(&progress)).unwrap();
+            s.write_all(&message_frame(&done)).unwrap();
+        });
+        let mut client = StompClient::connect(&url, None).unwrap();
+        client.subscribe("0", "/topic/public.worker.event").unwrap();
+        assert!(matches!(
+            client.wait_for_completion("abc", deadline()).unwrap(),
+            Outcome::Success { .. }
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn heart_beat_bytes_between_frames_are_skipped() {
+        let body = json!({
+            "task_status": {
+                "task_id": "abc",
+                "task_complete": true,
+                "result": {"outcome": "success", "type": "NoneType"}
+            }
+        })
+        .to_string();
+        let (url, handle) = spawn_broker(move |mut s| {
+            drive_handshake(&mut s);
+            // Bare \n bytes are STOMP heart-beats and must be skipped.
+            s.write_all(b"\n\n").unwrap();
+            s.write_all(&message_frame(&body)).unwrap();
+        });
+        let mut client = StompClient::connect(&url, None).unwrap();
+        client.subscribe("0", "/topic/public.worker.event").unwrap();
+        assert!(matches!(
+            client.wait_for_completion("abc", deadline()).unwrap(),
+            Outcome::Success { .. }
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn connect_with_auth_sends_login_and_passcode_headers() {
+        let auth = BasicAuth {
+            username: "alice".into(),
+            password: "hunter2".into(),
+        };
+        let (url, handle) = spawn_broker(|mut s| {
+            let f = read_server_frame(&mut s);
+            let head = String::from_utf8_lossy(&f);
+            assert!(head.contains("\nlogin:alice\n"), "headers: {head}");
+            assert!(head.contains("\npasscode:hunter2\n"), "headers: {head}");
+            s.write_all(b"CONNECTED\nversion:1.2\n\n\0").unwrap();
+        });
+        let _ = StompClient::connect(&url, Some(&auth)).unwrap();
+        handle.join().unwrap();
+    }
+}
