@@ -13,19 +13,29 @@ two REST calls plus an optional STOMP subscription. This binary is a Rust
 re-implementation of just that path. Everything else about the design follows
 from "be fast" and "stay protocol-compatible with upstream blueapi".
 
+The binary is named `blueapi` and is meant to shadow the upstream Python
+`blueapi` on PATH. It only handles `blueapi -c <CONFIG> controller run …`;
+every other invocation is forwarded by `exec` to the next `blueapi` on PATH
+(the upstream Python CLI), with argv unchanged. Detection is via clap:
+the CLI is a strict, single-variant `controller → run` subcommand tree, so
+anything `try_parse_from` doesn't accept — unknown subcommands, `--help`,
+`--version`, `-q`, `controller -o`, multiple `-c`, etc. — falls through to
+passthrough.
+
 ## Layout
 
 Single binary. `src/main.rs` is sectioned with banner comments; the YAML
 config loader and the REST/auth client each live in their own module:
 
-| file / section        | covers                                                          |
-| --------------------- | --------------------------------------------------------------- |
-| `main.rs` § CLI       | `clap` derive — must keep flag shape close to `blueapi controller run` |
-| `config.rs`           | hand-rolled YAML parser — only `api.url`, `stomp.{enabled,url,auth}`, and `logging.graylog` are read |
-| `blueapi.rs`          | `BlueApi` REST client: cache load/save, JWT `exp` parsing, OIDC refresh, `POST /tasks`, `PUT /worker/task`. Returns `ApiError::Unauthorised` for 401/403 so `main` can drive the login banner. |
-| `stomp.rs`            | hand-rolled STOMP 1.2 client over `std::net::TcpStream`. Exposes `StompClient::{connect, subscribe, wait_for_completion, disconnect}` and the `Outcome` enum. Hand-rolled because every maintained Rust STOMP crate (`stomp`, `tokio-stomp-2`, `async-stomp`) is async/tokio-based — pulling that in would defeat the cold-start goal. |
-| `main.rs` § Auth      | cache directory resolution + login banner UI                    |
-| `main.rs` § Main      | wiring: `BlueApi::create_task` → `BlueApi::start_task` → optional STOMP wait |
+| file / section          | covers                                                          |
+| ----------------------- | --------------------------------------------------------------- |
+| `main.rs` § CLI         | `clap` derive — strict `controller run` shape; anything else punts to passthrough |
+| `main.rs` § Passthrough | walks `PATH`, skips canonicalised self, `exec`s the next `blueapi` with our argv |
+| `config.rs`             | hand-rolled YAML parser — only `api.url`, `stomp.{enabled,url,auth}`, and `logging.graylog` are read |
+| `blueapi.rs`            | `BlueApi` REST client: cache load/save, JWT `exp` parsing, OIDC refresh, `POST /tasks`, `PUT /worker/task`. Returns `ApiError::Unauthorised` for 401/403 so `main` can drive the login banner. |
+| `stomp.rs`              | hand-rolled STOMP 1.2 client over `std::net::TcpStream`. Exposes `StompClient::{connect, subscribe, wait_for_completion, disconnect}` and the `Outcome` enum. Hand-rolled because every maintained Rust STOMP crate (`stomp`, `tokio-stomp-2`, `async-stomp`) is async/tokio-based — pulling that in would defeat the cold-start goal. |
+| `main.rs` § Auth        | cache directory resolution + login banner UI                    |
+| `main.rs` § Main        | wiring: `BlueApi::create_task` → `BlueApi::start_task` → optional STOMP wait |
 
 ## When upstream blueapi changes
 
@@ -68,6 +78,10 @@ blueapi server.
 - `cargo build --release` and `cargo clippy ... -D warnings` must be clean.
 - For a real smoke test, point `-c` at a working `blueapi_config.yaml` and
   invoke a known plan. `--bg` exercises both REST calls without needing STOMP.
+- To exercise passthrough without a real run: symlink `target/release/blueapi`
+  into a directory that comes ahead of the upstream Python `blueapi` on PATH,
+  then invoke something we don't handle (`blueapi --version`,
+  `blueapi controller state`, etc.). The upstream CLI should respond.
 - To exercise the auth-banner path without burning a real token, write a fake
   cache: a base64-encoded JSON `{oidc_config, access_token, refresh_token,
   id_token}` where `access_token` is a JWT with `exp` in the past and

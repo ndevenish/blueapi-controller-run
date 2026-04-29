@@ -1,22 +1,26 @@
-//! Lightweight reimplementation of `blueapi controller run`.
+//! Drop-in replacement for the `blueapi` CLI that handles only the hot path
+//! `blueapi -c <CONFIG> controller run [opts] <PLAN> [<PARAMS>]`.
 //!
-//! Reads the same YAML config that blueapi accepts (api/stomp/logging
-//! sections), reuses the cached OIDC access token from
-//! `${XDG_CACHE_HOME:-~/.cache}/blueapi_cache`, and drives the worker via two
-//! REST calls (POST /tasks, PUT /worker/task) plus an optional STOMP
-//! subscription on `/topic/public.worker.event` for foreground waits.
+//! Anything else — `serve`, `login`, `controller state`, even just
+//! `--version` — is forwarded to the next `blueapi` on PATH (the upstream
+//! Python CLI) by `exec`-ing it with our argv unchanged. The hot path
+//! handled here uses two REST calls (POST /tasks, PUT /worker/task) plus
+//! an optional STOMP subscription on `/topic/public.worker.event`, reusing
+//! the same YAML config and OIDC token cache as upstream.
 
 mod blueapi;
 mod config;
 mod stomp;
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::IsTerminal;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::{ArgAction, Parser};
+use clap::{ArgAction, Parser, Subcommand};
 use serde_json::Value;
 
 use crate::blueapi::{ApiError, BlueApi};
@@ -25,19 +29,45 @@ use crate::stomp::{Outcome, StompClient};
 
 // ---------------------------------------------------------------------------
 // CLI
+//
+// Single-variant `controller` and `run` enums on purpose: clap rejects any
+// other top-level subcommand or controller subsubcommand, which is exactly
+// the trigger we want for passthrough. The flag shape mirrors upstream
+// blueapi (`blueapi/cli/cli.py`); anything not modelled here punts.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "blueapi-controller-run",
-    about = "Fast reimplementation of `blueapi controller run`",
-    version
-)]
+#[derive(Parser)]
+#[command(name = "blueapi", bin_name = "blueapi")]
 struct Cli {
-    /// Path to blueapi YAML config (same schema as `blueapi -c`)
+    /// Path to blueapi YAML config (same schema as upstream `-c`)
     #[arg(short = 'c', long = "config", required = true)]
     config: PathBuf,
 
+    /// Verbose stderr logging
+    #[arg(short = 'v', long = "verbose", action = ArgAction::SetTrue)]
+    verbose: bool,
+
+    #[command(subcommand)]
+    cmd: TopCmd,
+}
+
+#[derive(Subcommand)]
+enum TopCmd {
+    /// Client utility for controlling and introspecting the worker
+    Controller {
+        #[command(subcommand)]
+        cmd: ControllerCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ControllerCmd {
+    /// Run a plan with parameters
+    Run(RunArgs),
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
     /// Instrument session associated with running the plan
     #[arg(short = 'i', long = "instrument-session", required = true)]
     instrument_session: String,
@@ -59,16 +89,50 @@ struct Cli {
     #[arg(short = 't', long = "timeout")]
     timeout: Option<f64>,
 
-    /// Verbose stderr logging
-    #[arg(short = 'v', long, action = ArgAction::SetTrue)]
-    verbose: bool,
-
     /// Plan name to run
     name: String,
 
     /// JSON object of plan parameters (default: `{}`)
     #[arg(default_value = "{}")]
     parameters: String,
+}
+
+// ---------------------------------------------------------------------------
+// Passthrough: when args don't match `controller run`, exec the next
+// `blueapi` on PATH (the upstream Python CLI) with our argv unchanged.
+// ---------------------------------------------------------------------------
+
+fn passthrough(argv: &[OsString]) -> Result<()> {
+    let me = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok());
+
+    let path = std::env::var_os("PATH").ok_or_else(|| anyhow!("PATH is not set"))?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join("blueapi");
+        if !candidate.is_file() {
+            continue;
+        }
+        if let (Some(me), Ok(canon)) = (me.as_ref(), candidate.canonicalize()) {
+            if &canon == me {
+                continue;
+            }
+        }
+        let arg0 = argv
+            .first()
+            .cloned()
+            .unwrap_or_else(|| OsString::from("blueapi"));
+        let err = std::process::Command::new(&candidate)
+            .arg0(&arg0)
+            .args(argv.iter().skip(1))
+            .exec();
+        return Err(anyhow::Error::new(err)
+            .context(format!("exec {} for passthrough", candidate.display())));
+    }
+    bail!(
+        "no other `blueapi` found on PATH to pass through to (this binary only handles \
+         `blueapi -c <CONFIG> controller run ...`)"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -132,17 +196,27 @@ fn note_logging(cfg: &LoggingConfig, verbose: bool) {
 // ---------------------------------------------------------------------------
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    let (config, verbose, run) = match Cli::try_parse_from(&argv) {
+        Ok(Cli {
+            config,
+            verbose,
+            cmd: TopCmd::Controller {
+                cmd: ControllerCmd::Run(run),
+            },
+        }) => (config, verbose, run),
+        Err(_) => return passthrough(&argv),
+    };
 
-    let cfg_text = fs::read_to_string(&cli.config)
-        .with_context(|| format!("reading config {}", cli.config.display()))?;
+    let cfg_text = fs::read_to_string(&config)
+        .with_context(|| format!("reading config {}", config.display()))?;
     let cfg = AppConfig::from_yaml(&cfg_text).context("parsing config YAML")?;
 
-    note_logging(&cfg.logging, cli.verbose);
+    note_logging(&cfg.logging, verbose);
 
-    let foreground = !cli.background;
+    let foreground = !run.background;
 
-    if cli.verbose {
+    if verbose {
         eprintln!("[cfg] api.url     = {}", cfg.api.url);
         eprintln!("[cfg] stomp.enabled = {}", cfg.stomp.enabled);
         if let Some(u) = &cfg.stomp.url {
@@ -163,42 +237,42 @@ fn main() -> Result<()> {
     }
 
     let params: Value =
-        serde_json::from_str(&cli.parameters).context("parameters must be valid JSON")?;
+        serde_json::from_str(&run.parameters).context("parameters must be valid JSON")?;
     if !params.is_object() {
         bail!("parameters must be a JSON object");
     }
 
-    let api = BlueApi::new(&cfg.api.url, &cache_dir(), cli.verbose);
+    let api = BlueApi::new(&cfg.api.url, &cache_dir(), verbose);
     if let Some(reason) = &api.auth_banner_reason {
-        print_login_banner(&cli.config, reason);
+        print_login_banner(&config, reason);
     }
     let banner_shown = api.auth_banner_reason.is_some();
 
     // 1) POST /tasks  →  { "task_id": "<uuid>" }
-    let task_id = match api.create_task(&cli.name, &params, &cli.instrument_session) {
+    let task_id = match api.create_task(&run.name, &params, &run.instrument_session) {
         Ok(id) => id,
         Err(ApiError::Unauthorised { code, .. }) => {
             if !banner_shown {
                 print_login_banner(
-                    &cli.config,
+                    &config,
                     &format!("Server rejected your access token (HTTP {code})."),
                 );
             }
             bail!("Unauthorised request");
         }
         Err(ApiError::Status { code, body }) => {
-            bail!(handle_create_task_error(code, &body, &cli.name));
+            bail!(handle_create_task_error(code, &body, &run.name));
         }
         Err(ApiError::Transport(e)) => return Err(e).context("POST /tasks"),
     };
 
-    if cli.verbose {
+    if verbose {
         eprintln!("[task] created {task_id}");
     }
 
     if !foreground {
         // 2) PUT /worker/task to start it, then exit
-        start_task(&api, &task_id, &cli.config, banner_shown)?;
+        start_task(&api, &task_id, &config, banner_shown)?;
         println!("{task_id}");
         return Ok(());
     }
@@ -214,12 +288,12 @@ fn main() -> Result<()> {
         .context("connecting to STOMP broker")?;
     stomp.subscribe("0", "/topic/public.worker.event")?;
 
-    start_task(&api, &task_id, &cli.config, banner_shown)?;
-    if cli.verbose {
+    start_task(&api, &task_id, &config, banner_shown)?;
+    if verbose {
         eprintln!("[task] started {task_id}, waiting for completion");
     }
 
-    let deadline = cli
+    let deadline = run
         .timeout
         .map(|t| Instant::now() + Duration::from_secs_f64(t));
     let outcome = stomp.wait_for_completion(&task_id, deadline)?;

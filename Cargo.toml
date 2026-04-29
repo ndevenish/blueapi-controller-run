@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "blueapi-controller-run"
+name = "blueapi"
 path = "src/main.rs"
 
 [dependencies]
