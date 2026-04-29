@@ -2,6 +2,8 @@
 
 Agent-facing notes. See `README.md` for user-facing documentation.
 
+Commit after every change.
+
 ## Purpose
 
 This crate exists for one reason: `blueapi controller run` takes ~6 s to start
@@ -13,15 +15,16 @@ from "be fast" and "stay protocol-compatible with upstream blueapi".
 
 ## Layout
 
-Single binary, single file. `src/main.rs` is sectioned with banner comments:
+Single binary. `src/main.rs` is sectioned with banner comments; the YAML
+config loader lives in its own module:
 
-| section  | covers                                                          |
-| -------- | --------------------------------------------------------------- |
-| CLI      | `clap` derive — must keep flag shape close to `blueapi controller run` |
-| Config   | `serde_yaml` — only `api.url`, `stomp.{enabled,url,auth}`, and `logging.graylog` are read |
-| Auth     | cache load/save, JWT `exp` parsing, OIDC refresh, login banner  |
-| Main     | `POST /tasks` → `PUT /worker/task` → optional STOMP wait        |
-| STOMP    | hand-rolled STOMP 1.2 client over `std::net::TcpStream`         |
+| file / section        | covers                                                          |
+| --------------------- | --------------------------------------------------------------- |
+| `main.rs` § CLI       | `clap` derive — must keep flag shape close to `blueapi controller run` |
+| `config.rs`           | hand-rolled YAML parser — only `api.url`, `stomp.{enabled,url,auth}`, and `logging.graylog` are read |
+| `main.rs` § Auth      | cache load/save, JWT `exp` parsing, OIDC refresh, login banner  |
+| `main.rs` § Main      | `POST /tasks` → `PUT /worker/task` → optional STOMP wait        |
+| `main.rs` § STOMP     | hand-rolled STOMP 1.2 client over `std::net::TcpStream`         |
 
 ## When upstream blueapi changes
 
